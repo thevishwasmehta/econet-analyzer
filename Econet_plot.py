@@ -1,4 +1,5 @@
 import io
+import re
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -8,28 +9,265 @@ st.set_page_config(layout="wide", page_title="Econet DataScope Analyzer")
 st.title("Econet Pro Data Analyzer")
 
 
-@st.cache_data(show_spinner="Reading and indexing CSV data...")
-def load_data(file_bytes: bytes) -> pd.DataFrame:
+def _safe_to_datetime(series: pd.Series) -> pd.Series:
+    try:
+        return pd.to_datetime(series, format="mixed", errors="coerce", cache=True)
+    except (TypeError, ValueError):
+        return pd.to_datetime(series, errors="coerce", cache=True)
+
+
+def _name_score(col_name: str, keywords: tuple[str, ...]) -> int:
+    clean = re.sub(r"[^a-z0-9]+", " ", str(col_name).strip().lower()).strip()
+    tokens = set(clean.split())
+    score = 0
+    for kw in keywords:
+        if kw == clean:
+            score += 6
+        elif kw in clean:
+            score += 4
+        elif kw in tokens:
+            score += 3
+    return score
+
+
+def _classify_column(df: pd.DataFrame, col: str) -> dict | None:
+    sample = df[col].dropna().head(25)
+    if sample.empty:
+        return None
+
+    clean_name = re.sub(r"[^a-z0-9]+", " ", str(col).strip().lower()).strip()
+    dt_kw = ("datetime", "date time", "timestamp", "time stamp", "tstamp", "abs time", "abstime", "absolute time", "utc", "recorded at", "logged at")
+    date_kw = ("date", "logdate", "sampledate", "ymd", "mdy", "dmy")
+    time_kw = ("time", "clock", "hms", "abs", "elapsed", "epoch", "unix")
+
+    has_any_time_name = (_name_score(col, dt_kw + date_kw + time_kw) > 0)
+
+    # 1. Already a datetime dtype
+    if pd.api.types.is_datetime64_any_dtype(df[col]):
+        return {"col": col, "kind": "datetime", "score": 100 + _name_score(col, dt_kw)}
+
+    # 2. Numeric column (Epoch, Excel serial, YYYYMMDD, HHMMSS, or Elapsed seconds)
+    if pd.api.types.is_numeric_dtype(df[col]):
+        vals = pd.to_numeric(sample, errors="coerce").dropna()
+        if vals.empty or not has_any_time_name:
+            return None
+
+        med = float(vals.median())
+        all_int_like = bool((vals % 1 == 0).all())
+
+        if all_int_like and (vals >= 19700101).all() and (vals <= 21001231).all() and _name_score(col, date_kw) > 0:
+            return {"col": col, "kind": "date_yyyymmdd", "score": 70 + _name_score(col, date_kw)}
+
+        if all_int_like and (vals >= 0).all() and (vals <= 235959).all() and _name_score(col, ("time", "hms", "clock")) > 0:
+            if ((vals % 100) < 60).all() and (((vals // 100) % 100) < 60).all():
+                return {"col": col, "kind": "time_hhmmss", "score": 60 + _name_score(col, time_kw)}
+
+        if 1e18 <= med <= 2e19:
+            return {"col": col, "kind": "epoch_ns", "score": 90 + _name_score(col, dt_kw)}
+        if 1e15 <= med <= 2e16:
+            return {"col": col, "kind": "epoch_us", "score": 90 + _name_score(col, dt_kw)}
+        if 1e12 <= med <= 2e13:
+            return {"col": col, "kind": "epoch_ms", "score": 90 + _name_score(col, dt_kw)}
+        if 9e8 <= med <= 4e9:
+            return {"col": col, "kind": "epoch_s", "score": 90 + _name_score(col, dt_kw)}
+        if 25000 <= med <= 75000 and _name_score(col, ("date", "abs", "timestamp", "time")) > 0:
+            return {"col": col, "kind": "excel_days", "score": 80 + _name_score(col, dt_kw)}
+
+        # Elapsed / Abs numeric seconds (monotonic non-negative)
+        if (vals >= 0).all() and vals.is_monotonic_increasing:
+            return {"col": col, "kind": "elapsed_s", "score": 45 + _name_score(col, ("abs time", "abstime", "elapsed", "time"))}
+
+        return None
+
+    # 3. String / Object column
+    s = sample.astype(str).str.strip()
+    s = s[s != ""]
+    if s.empty:
+        return None
+
+    # Never treat plain numbers stored as strings as timestamps
+    if s.str.fullmatch(r"[-+]?\d+(\.\d+)?").all():
+        return None
+
+    # Time-only string (e.g. 10:32:01 or 10:32:01.250 or 10:32 AM)
+    time_regex = r"^\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?(\s?[APap][Mm])?$"
+    if s.str.match(time_regex).mean() >= 0.8:
+        return {"col": col, "kind": "time_str", "score": 65 + _name_score(col, time_kw)}
+
+    # Must look date/time-like (contain delimiters or month words) before calling pd.to_datetime
+    has_delimiters = s.str.contains(r"[-/:T]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec", case=False, regex=True)
+    if has_delimiters.mean() < 0.8:
+        return None
+
+    parsed = _safe_to_datetime(s)
+    valid_ratio = parsed.notna().mean()
+    if valid_ratio < 0.8:
+        return None
+
+    valid_parsed = parsed.dropna()
+    # Check if all parsed times are midnight (00:00:00) AND strings have no ':' -> Date-only
+    has_colon = s.str.contains(":").any()
+    if not has_colon and (valid_parsed.dt.hour == 0).all() and (valid_parsed.dt.minute == 0).all() and (valid_parsed.dt.second == 0).all():
+        return {"col": col, "kind": "date_str", "score": 70 + _name_score(col, date_kw)}
+
+    # Otherwise it's a full DateTime string!
+    bonus = _name_score(col, dt_kw) + (2 if "abs" in clean_name else 0)
+    return {"col": col, "kind": "datetime_str", "score": 95 + bonus}
+
+
+def analyze_time_candidates(df: pd.DataFrame) -> list[dict]:
+    classified = []
+    for col in df.columns:
+        info = _classify_column(df, col)
+        if info is not None:
+            classified.append(info)
+
+    candidates = []
+
+    # Candidate 1: Combined Date + Time pairs
+    dates = [c for c in classified if c["kind"] in ("date_str", "date_yyyymmdd")]
+    times = [c for c in classified if c["kind"] in ("time_str", "time_hhmmss")]
+    for d in dates:
+        for t in times:
+            candidates.append({
+                "label": f"Combined: '{d['col']}' + '{t['col']}'",
+                "mode": "date_time_pair",
+                "col1": d["col"],
+                "col2": t["col"],
+                "kind1": d["kind"],
+                "kind2": t["kind"],
+                "score": 110 + (d["score"] + t["score"]) // 10,
+            })
+
+    # Candidate 2: Single full DateTime / Epoch / Excel / Time-only / Date-only / Elapsed columns
+    for c in classified:
+        kind = c["kind"]
+        if kind in ("datetime", "datetime_str"):
+            label = f"DateTime column: '{c['col']}'"
+        elif kind.startswith("epoch_"):
+            unit = kind.split("_")[1]
+            label = f"Epoch ({unit}) column: '{c['col']}'"
+        elif kind == "excel_days":
+            label = f"Excel DateTime column: '{c['col']}'"
+        elif kind in ("time_str", "time_hhmmss"):
+            label = f"Time-only column: '{c['col']}' (anchored to today)"
+        elif kind in ("date_str", "date_yyyymmdd"):
+            label = f"Date-only column: '{c['col']}'"
+        elif kind == "elapsed_s":
+            label = f"Elapsed/Abs seconds column: '{c['col']}' (converted to datetime)"
+        else:
+            continue
+
+        candidates.append({
+            "label": label,
+            "mode": kind,
+            "col1": c["col"],
+            "col2": None,
+            "kind1": kind,
+            "kind2": None,
+            "score": c["score"],
+        })
+
+    # Sort highest score first
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    return candidates
+
+
+def build_datetime_series(df: pd.DataFrame, candidate: dict | None) -> pd.Series:
+    if candidate is None:
+        base = pd.Timestamp.today().normalize()
+        return base + pd.to_timedelta(range(len(df)), unit="s")
+
+    mode = candidate["mode"]
+    c1, c2 = candidate["col1"], candidate["col2"]
+
+    if mode == "date_time_pair":
+        if candidate["kind1"] == "date_yyyymmdd":
+            d_str = pd.to_numeric(df[c1], errors="coerce").astype("Int64").astype(str)
+            d_str = d_str.str.replace(r"^(\d{4})(\d{2})(\d{2})$", r"\1-\2-\3", regex=True)
+        else:
+            d_str = df[c1].astype(str).str.strip()
+
+        if candidate["kind2"] == "time_hhmmss":
+            t_str = pd.to_numeric(df[c2], errors="coerce").astype("Int64").astype(str).str.zfill(6)
+            t_str = t_str.str.replace(r"^(\d{2})(\d{2})(\d{2})$", r"\1:\2:\3", regex=True)
+        else:
+            t_str = df[c2].astype(str).str.strip()
+
+        return _safe_to_datetime(d_str + " " + t_str)
+
+    if mode in ("datetime", "datetime_str", "date_str"):
+        return _safe_to_datetime(df[c1])
+
+    if mode == "date_yyyymmdd":
+        d_str = pd.to_numeric(df[c1], errors="coerce").astype("Int64").astype(str)
+        return pd.to_datetime(d_str, format="%Y%m%d", errors="coerce")
+
+    if mode in ("time_str", "time_hhmmss"):
+        today_str = pd.Timestamp.today().strftime("%Y-%m-%d")
+        if mode == "time_hhmmss":
+            t_str = pd.to_numeric(df[c1], errors="coerce").astype("Int64").astype(str).str.zfill(6)
+            t_str = t_str.str.replace(r"^(\d{2})(\d{2})(\d{2})$", r"\1:\2:\3", regex=True)
+        else:
+            t_str = df[c1].astype(str).str.strip()
+
+        dt = _safe_to_datetime(today_str + " " + t_str)
+        # Handle midnight rollover (e.g., 23:59:59 -> 00:00:01)
+        rollovers = (dt.diff() < pd.Timedelta(hours=-12)).fillna(False).cumsum()
+        return dt + rollovers * pd.Timedelta(days=1)
+
+    if mode.startswith("epoch_"):
+        unit = mode.split("_")[1]
+        return pd.to_datetime(pd.to_numeric(df[c1], errors="coerce"), unit=unit, errors="coerce")
+
+    if mode == "excel_days":
+        return pd.to_datetime(pd.to_numeric(df[c1], errors="coerce"), unit="D", origin="1899-12-30", errors="coerce")
+
+    if mode == "elapsed_s":
+        base = pd.Timestamp.today().normalize()
+        return base + pd.to_timedelta(pd.to_numeric(df[c1], errors="coerce"), unit="s")
+
+    base = pd.Timestamp.today().normalize()
+    return base + pd.to_timedelta(range(len(df)), unit="s")
+
+
+@st.cache_data(show_spinner="Reading and analyzing CSV columns...")
+def load_and_analyze_csv(file_bytes: bytes) -> tuple[pd.DataFrame, list[dict]]:
     df = pd.read_csv(io.BytesIO(file_bytes))
-    if "Date" in df.columns and "Time" in df.columns:
-        try:
-            dt_strings = df["Date"].astype(str) + " " + df["Time"].astype(str)
-            df["Datetime"] = pd.to_datetime(dt_strings, cache=True)
-        except Exception:
-            df["Datetime"] = df.index
-    else:
-        df["Datetime"] = df.index
-    return df
+    df.columns = df.columns.astype(str).str.strip()
+    candidates = analyze_time_candidates(df)
+    return df, candidates
+
+
+@st.cache_data(show_spinner="Parsing X-axis datetime...")
+def get_cached_datetime(file_bytes: bytes, candidate: dict | None) -> pd.Series:
+    df = pd.read_csv(io.BytesIO(file_bytes))
+    df.columns = df.columns.astype(str).str.strip()
+    return build_datetime_series(df, candidate)
 
 
 # ---------------------------------------------------------
-# 1. UPLOAD DATA
+# 1. UPLOAD & AUTO-ANALYZE DATA
 # ---------------------------------------------------------
 uploaded_file = st.file_uploader("Upload your CSV file here", type=["csv"])
 
 if uploaded_file is not None:
-    df = load_data(uploaded_file.getvalue())
-    st.success(f"Loaded {len(df):,} rows successfully!")
+    file_bytes = uploaded_file.getvalue()
+    df, candidates = load_and_analyze_csv(file_bytes)
+
+    if candidates:
+        labels = [c["label"] for c in candidates]
+        selected_idx = 0
+        with st.expander(f"Auto-detected X-Axis (Datetime): **{labels[0]}** — click to change", expanded=False):
+            selected_label = st.selectbox("Choose detected time source", options=labels, index=0)
+            selected_idx = labels.index(selected_label)
+        chosen_candidate = candidates[selected_idx]
+        x_datetime = get_cached_datetime(file_bytes, chosen_candidate)
+        st.success(f"Loaded {len(df):,} rows! X-Axis set to **{chosen_candidate['label']}**")
+    else:
+        chosen_candidate = None
+        x_datetime = get_cached_datetime(file_bytes, None)
+        st.warning(f"Loaded {len(df):,} rows, but no Date/Time/Abs-Time column was detected — using synthetic 1s datetime index.")
 
     numeric_columns = df.select_dtypes(include="number").columns.tolist()
 
@@ -57,8 +295,10 @@ if uploaded_file is not None:
     if fast_downsample and len(df) > 15000:
         step = max(1, len(df) // 15000)
         plot_df = df.iloc[::step]
+        plot_x = x_datetime.iloc[::step]
     else:
         plot_df = df
+        plot_x = x_datetime
 
     total_graphs = grid_rows * grid_cols
     all_graphs_config = []
@@ -97,7 +337,6 @@ if uploaded_file is not None:
     # ---------------------------------------------------------
     st.markdown("### Your Custom Dashboard *(Zoom any graph to sync all — double-click to reset)*")
 
-    # Check if at least one graph has variables selected
     active_graphs = [
         [vars_list for vars_list in cfg if len(vars_list) > 0]
         for cfg in all_graphs_config
@@ -136,7 +375,6 @@ if uploaded_file is not None:
             y_axis_name = "y" if idx == 1 else f"y{idx}"
             y_layout_key = "yaxis" if idx == 1 else f"yaxis{idx}"
 
-            # Shrink this subplot's right edge if it has > 2 Y-axes
             d0, d1 = fig.layout[x_layout_key].domain
             subplot_width = d1 - d0
             extra_axes = max(0, len(active_axes) - 2)
@@ -173,7 +411,7 @@ if uploaded_file is not None:
                 for var in vars_in_axis:
                     fig.add_trace(
                         go.Scattergl(
-                            x=plot_df["Datetime"],
+                            x=plot_x,
                             y=plot_df[var],
                             name=f"G{idx}: {var}" if total_graphs > 1 else var,
                             mode=trace_mode,
@@ -183,18 +421,18 @@ if uploaded_file is not None:
                         )
                     )
 
-        # Link every subplot's X-axis zoom to the first active subplot
         anchor_x = "x" if first_active_idx == 1 else f"x{first_active_idx}"
         for k in range(1, total_graphs + 1):
             xk = "xaxis" if k == 1 else f"xaxis{k}"
             if k != first_active_idx:
                 fig.layout[xk].matches = anchor_x
             fig.layout[xk].showticklabels = True
+            fig.layout[xk].type = "date"
 
         fig.update_layout(
             height=max(480, 380 * grid_rows),
             hovermode="x unified",
-            uirevision=uploaded_file.name,
+            uirevision=f"{uploaded_file.name}_{chosen_candidate['label'] if chosen_candidate else 'none'}",
             margin=dict(t=80, b=40),
             legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0),
         )
