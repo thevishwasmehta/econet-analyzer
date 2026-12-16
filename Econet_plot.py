@@ -42,11 +42,9 @@ def _classify_column(df: pd.DataFrame, col: str) -> dict | None:
 
     has_any_time_name = (_name_score(col, dt_kw + date_kw + time_kw) > 0)
 
-    # 1. Already a datetime dtype
     if pd.api.types.is_datetime64_any_dtype(df[col]):
         return {"col": col, "kind": "datetime", "score": 100 + _name_score(col, dt_kw)}
 
-    # 2. Numeric column (Epoch, Excel serial, YYYYMMDD, HHMMSS, or Elapsed seconds)
     if pd.api.types.is_numeric_dtype(df[col]):
         vals = pd.to_numeric(sample, errors="coerce").dropna()
         if vals.empty or not has_any_time_name:
@@ -73,44 +71,36 @@ def _classify_column(df: pd.DataFrame, col: str) -> dict | None:
         if 25000 <= med <= 75000 and _name_score(col, ("date", "abs", "timestamp", "time")) > 0:
             return {"col": col, "kind": "excel_days", "score": 80 + _name_score(col, dt_kw)}
 
-        # Elapsed / Abs numeric seconds (monotonic non-negative)
         if (vals >= 0).all() and vals.is_monotonic_increasing:
             return {"col": col, "kind": "elapsed_s", "score": 45 + _name_score(col, ("abs time", "abstime", "elapsed", "time"))}
 
         return None
 
-    # 3. String / Object column
     s = sample.astype(str).str.strip()
     s = s[s != ""]
     if s.empty:
         return None
 
-    # Never treat plain numbers stored as strings as timestamps
     if s.str.fullmatch(r"[-+]?\d+(\.\d+)?").all():
         return None
 
-    # Time-only string (e.g. 10:32:01 or 10:32:01.250 or 10:32 AM)
     time_regex = r"^\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?(\s?[APap][Mm])?$"
     if s.str.match(time_regex).mean() >= 0.8:
         return {"col": col, "kind": "time_str", "score": 65 + _name_score(col, time_kw)}
 
-    # Must look date/time-like (contain delimiters or month words) before calling pd.to_datetime
     has_delimiters = s.str.contains(r"[-/:T]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec", case=False, regex=True)
     if has_delimiters.mean() < 0.8:
         return None
 
     parsed = _safe_to_datetime(s)
-    valid_ratio = parsed.notna().mean()
-    if valid_ratio < 0.8:
+    if parsed.notna().mean() < 0.8:
         return None
 
     valid_parsed = parsed.dropna()
-    # Check if all parsed times are midnight (00:00:00) AND strings have no ':' -> Date-only
     has_colon = s.str.contains(":").any()
     if not has_colon and (valid_parsed.dt.hour == 0).all() and (valid_parsed.dt.minute == 0).all() and (valid_parsed.dt.second == 0).all():
         return {"col": col, "kind": "date_str", "score": 70 + _name_score(col, date_kw)}
 
-    # Otherwise it's a full DateTime string!
     bonus = _name_score(col, dt_kw) + (2 if "abs" in clean_name else 0)
     return {"col": col, "kind": "datetime_str", "score": 95 + bonus}
 
@@ -124,7 +114,6 @@ def analyze_time_candidates(df: pd.DataFrame) -> list[dict]:
 
     candidates = []
 
-    # Candidate 1: Combined Date + Time pairs
     dates = [c for c in classified if c["kind"] in ("date_str", "date_yyyymmdd")]
     times = [c for c in classified if c["kind"] in ("time_str", "time_hhmmss")]
     for d in dates:
@@ -139,7 +128,6 @@ def analyze_time_candidates(df: pd.DataFrame) -> list[dict]:
                 "score": 110 + (d["score"] + t["score"]) // 10,
             })
 
-    # Candidate 2: Single full DateTime / Epoch / Excel / Time-only / Date-only / Elapsed columns
     for c in classified:
         kind = c["kind"]
         if kind in ("datetime", "datetime_str"):
@@ -168,7 +156,6 @@ def analyze_time_candidates(df: pd.DataFrame) -> list[dict]:
             "score": c["score"],
         })
 
-    # Sort highest score first
     candidates.sort(key=lambda x: x["score"], reverse=True)
     return candidates
 
@@ -212,7 +199,6 @@ def build_datetime_series(df: pd.DataFrame, candidate: dict | None) -> pd.Series
             t_str = df[c1].astype(str).str.strip()
 
         dt = _safe_to_datetime(today_str + " " + t_str)
-        # Handle midnight rollover (e.g., 23:59:59 -> 00:00:01)
         rollovers = (dt.diff() < pd.Timedelta(hours=-12)).fillna(False).cumsum()
         return dt + rollovers * pd.Timedelta(days=1)
 
@@ -247,64 +233,106 @@ def get_cached_datetime(file_bytes: bytes, candidate: dict | None) -> pd.Series:
 
 
 # ---------------------------------------------------------
-# 1. UPLOAD & AUTO-ANALYZE DATA
+# 1. UPLOAD & AUTO-ANALYZE ONE OR MORE CSV FILES
 # ---------------------------------------------------------
-uploaded_file = st.file_uploader("Upload your CSV file here", type=["csv"])
+uploaded_files = st.file_uploader(
+    "Upload one or more CSV files here",
+    type=["csv"],
+    accept_multiple_files=True,
+)
 
-if uploaded_file is not None:
-    file_bytes = uploaded_file.getvalue()
-    df, candidates = load_and_analyze_csv(file_bytes)
+if uploaded_files:
+    datasets = {}
+    all_variable_options = []
+    any_large_file = False
 
-    if candidates:
-        labels = [c["label"] for c in candidates]
-        selected_idx = 0
-        with st.expander(f"Auto-detected X-Axis (Datetime): **{labels[0]}** — click to change", expanded=False):
-            selected_label = st.selectbox("Choose detected time source", options=labels, index=0)
-            selected_idx = labels.index(selected_label)
-        chosen_candidate = candidates[selected_idx]
+    for file_idx, uploaded_file in enumerate(uploaded_files, start=1):
+        fid = f"F{file_idx}"
+        file_bytes = uploaded_file.getvalue()
+        df, candidates = load_and_analyze_csv(file_bytes)
+
+        if len(df) > 50000:
+            any_large_file = True
+
+        if candidates:
+            labels = [c["label"] for c in candidates]
+            with st.expander(
+                f"**{fid} — {uploaded_file.name}** ({len(df):,} rows) | X-Axis: {labels[0]}",
+                expanded=False,
+            ):
+                selected_label = st.selectbox(
+                    f"Choose detected time source for {fid}",
+                    options=labels,
+                    index=0,
+                    key=f"time_src_{fid}_{uploaded_file.name}",
+                )
+                chosen_candidate = candidates[labels.index(selected_label)]
+        else:
+            chosen_candidate = None
+            st.warning(
+                f"**{fid} — {uploaded_file.name}** ({len(df):,} rows): No Date/Time/Abs-Time column detected — using synthetic 1s datetime index."
+            )
+
         x_datetime = get_cached_datetime(file_bytes, chosen_candidate)
-        st.success(f"Loaded {len(df):,} rows! X-Axis set to **{chosen_candidate['label']}**")
-    else:
-        chosen_candidate = None
-        x_datetime = get_cached_datetime(file_bytes, None)
-        st.warning(f"Loaded {len(df):,} rows, but no Date/Time/Abs-Time column was detected — using synthetic 1s datetime index.")
+        numeric_cols = df.select_dtypes(include="number").columns.tolist()
 
-    numeric_columns = df.select_dtypes(include="number").columns.tolist()
+        datasets[fid] = {
+            "name": uploaded_file.name,
+            "df": df,
+            "x_datetime": x_datetime,
+            "numeric_cols": numeric_cols,
+            "chosen_label": chosen_candidate["label"] if chosen_candidate else "none",
+        }
+
+        for col in numeric_cols:
+            all_variable_options.append((fid, col))
+
+    multi_file = len(datasets) > 1
+    st.success(f"Ready! Loaded {len(datasets)} CSV file(s) with {len(all_variable_options)} total numeric variables.")
 
     st.divider()
 
     # ---------------------------------------------------------
-    # 2. DASHBOARD BUILDER (Rows, Columns, Speed, and Axes)
+    # 2. DASHBOARD BUILDER (Rows, Columns, Speed, Sync, and Axes)
     # ---------------------------------------------------------
     st.markdown("### Dashboard Builder")
 
-    col1, col2, col3, col4 = st.columns([1, 1, 1, 1])
+    col1, col2, col3, col4, col5 = st.columns(5)
     with col1:
         grid_rows = st.number_input("Number of Rows", min_value=1, max_value=10, value=1)
     with col2:
         grid_cols = st.number_input("Number of Columns", min_value=1, max_value=10, value=1)
     with col3:
-        show_markers = st.checkbox("Show point markers", value=False, help="Keep unchecked for fastest plotting")
+        sync_zoom = st.checkbox("Sync zoom across graphs", value=True)
     with col4:
+        show_markers = st.checkbox("Show point markers", value=False, help="Keep unchecked for fastest plotting")
+    with col5:
         fast_downsample = st.checkbox(
-            "Fast downsample (15k pts max)",
-            value=len(df) > 50000,
-            help="Speeds up huge CSVs by plotting evenly spaced points",
+            "Fast downsample (15k pts/file)",
+            value=any_large_file,
+            help="Speeds up huge CSVs by plotting evenly spaced points per file",
         )
 
-    if fast_downsample and len(df) > 15000:
-        step = max(1, len(df) // 15000)
-        plot_df = df.iloc[::step]
-        plot_x = x_datetime.iloc[::step]
-    else:
-        plot_df = df
-        plot_x = x_datetime
+    # Prepare plotted DataFrames & X-axes (downsampled per file if enabled)
+    plot_sources = {}
+    for fid, data in datasets.items():
+        df_i = data["df"]
+        x_i = data["x_datetime"]
+        if fast_downsample and len(df_i) > 15000:
+            step = max(1, len(df_i) // 15000)
+            plot_sources[fid] = (df_i.iloc[::step], x_i.iloc[::step])
+        else:
+            plot_sources[fid] = (df_i, x_i)
 
     total_graphs = grid_rows * grid_cols
     all_graphs_config = []
 
     st.markdown(f"**Configure your {total_graphs} graph(s) below:**")
     tabs = st.tabs([f"Graph {i+1}" for i in range(total_graphs)])
+
+    def format_var_option(opt: tuple[str, str]) -> str:
+        fid, col_name = opt
+        return f"[{fid}] {col_name}" if multi_file else col_name
 
     for i, tab in enumerate(tabs):
         with tab:
@@ -323,7 +351,8 @@ if uploaded_file is not None:
                 with axis_cols[a]:
                     selected = st.multiselect(
                         f"Axis {a+1} Variables",
-                        options=numeric_columns,
+                        options=all_variable_options,
+                        format_func=format_var_option,
                         key=f"g{i}_a{a}",
                     )
                     graph_vars.append(selected)
@@ -333,9 +362,10 @@ if uploaded_file is not None:
     st.divider()
 
     # ---------------------------------------------------------
-    # 3. DRAW THE SYNCHRONIZED CUSTOM GRID & GRAPHS
+    # 3. DRAW THE CUSTOM GRID & GRAPHS
     # ---------------------------------------------------------
-    st.markdown("### Your Custom Dashboard *(Zoom any graph to sync all — double-click to reset)*")
+    sync_note = "Zoom any graph to sync all — double-click to reset" if sync_zoom else "Independent zoom per graph"
+    st.markdown(f"### Your Custom Dashboard *({sync_note})*")
 
     active_graphs = [
         [vars_list for vars_list in cfg if len(vars_list) > 0]
@@ -344,7 +374,7 @@ if uploaded_file is not None:
     has_any_data = any(len(g) > 0 for g in active_graphs)
 
     if not has_any_data:
-        st.info("Select variables in the tabs above to generate your synchronized dashboard.")
+        st.info("Select variables in the tabs above to generate your dashboard.")
     else:
         h_space = min(0.14, 0.5 / grid_cols) if grid_cols > 1 else 0.05
         v_space = min(0.10, 0.5 / grid_rows) if grid_rows > 1 else 0.08
@@ -352,7 +382,7 @@ if uploaded_file is not None:
         fig = make_subplots(
             rows=grid_rows,
             cols=grid_cols,
-            shared_xaxes="all",
+            shared_xaxes="all" if sync_zoom else False,
             subplot_titles=[f"Graph {i+1}" for i in range(total_graphs)],
             horizontal_spacing=h_space,
             vertical_spacing=v_space,
@@ -408,12 +438,20 @@ if uploaded_file is not None:
                             position=pos,
                         )
 
-                for var in vars_in_axis:
+                for fid, var in vars_in_axis:
+                    src_df, src_x = plot_sources[fid]
+                    label_prefix = f"[{fid}] " if multi_file else ""
+                    trace_name = (
+                        f"G{idx} {label_prefix}{var}"
+                        if total_graphs > 1
+                        else f"{label_prefix}{var}"
+                    )
+
                     fig.add_trace(
                         go.Scattergl(
-                            x=plot_x,
-                            y=plot_df[var],
-                            name=f"G{idx}: {var}" if total_graphs > 1 else var,
+                            x=src_x,
+                            y=src_df[var],
+                            name=trace_name,
                             mode=trace_mode,
                             connectgaps=False,
                             xaxis=x_axis_name,
@@ -424,15 +462,16 @@ if uploaded_file is not None:
         anchor_x = "x" if first_active_idx == 1 else f"x{first_active_idx}"
         for k in range(1, total_graphs + 1):
             xk = "xaxis" if k == 1 else f"xaxis{k}"
-            if k != first_active_idx:
+            if sync_zoom and k != first_active_idx:
                 fig.layout[xk].matches = anchor_x
             fig.layout[xk].showticklabels = True
             fig.layout[xk].type = "date"
 
+        ui_key = "|".join(f"{d['name']}:{d['chosen_label']}" for d in datasets.values()) + f"|{sync_zoom}"
         fig.update_layout(
             height=max(480, 380 * grid_rows),
             hovermode="x unified",
-            uirevision=f"{uploaded_file.name}_{chosen_candidate['label'] if chosen_candidate else 'none'}",
+            uirevision=ui_key,
             margin=dict(t=80, b=40),
             legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0),
         )
