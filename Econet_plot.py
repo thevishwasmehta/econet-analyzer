@@ -1,5 +1,8 @@
+import csv
 import io
+import itertools
 import re
+import openpyxl
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -7,6 +10,247 @@ import streamlit as st
 
 st.set_page_config(layout="wide", page_title="Econet DataScope Analyzer")
 st.title("Econet Pro Data Analyzer")
+
+
+def _decode_csv_bytes(file_bytes: bytes) -> str:
+    try:
+        return file_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return file_bytes.decode("cp1252", errors="replace")
+
+
+def _dedupe_columns(cols: list[str]) -> list[str]:
+    seen = {}
+    out = []
+    for i, c in enumerate(cols):
+        name = re.sub(r"\s+", " ", str(c).strip()) or f"Column_{i + 1}"
+        if name in seen:
+            seen[name] += 1
+            out.append(f"{name}_{seen[name]}")
+        else:
+            seen[name] = 0
+            out.append(name)
+    return out
+
+
+def _cell_str(val) -> str:
+    return "" if val is None else str(val).strip()
+
+
+def _detect_format_from_preview(preview: list[list]) -> tuple[str, list[str], int, set[int]]:
+    """
+    Inspects first <=15 rows and returns:
+    (detected_format, col_names, data_start_idx, skip_row_indices)
+    """
+    if not preview:
+        return "Empty File", [], 0, set()
+
+    # 1. Check for UL Data (LabVIEW HMI / Calibration File / Unit > / Class/Unit Selectors >)
+    preview_text = " ".join(" ".join(_cell_str(c) for c in r) for r in preview[:10]).lower()
+    is_ul_format = any(
+        marker in preview_text
+        for marker in ("calibration file", "absolute time code", "class/unit selectors >", "unit >")
+    )
+
+    if is_ul_format:
+        header_idx = None
+        for idx, row in enumerate(preview):
+            row_l = [_cell_str(c).lower() for c in row]
+            if ("date" in row_l and "time" in row_l) or ("absolute time code" in row_l):
+                header_idx = idx
+                break
+
+        if header_idx is not None:
+            raw_headers = list(preview[header_idx])
+            while raw_headers and _cell_str(raw_headers[-1]) == "":
+                raw_headers.pop()
+
+            skip_rows = set(range(header_idx + 1))
+            unit_row = None
+
+            for sub_idx in range(header_idx + 1, min(len(preview), header_idx + 5)):
+                sub_l = " ".join(_cell_str(c).lower() for c in preview[sub_idx])
+                if "unit >" in sub_l and "class/unit" not in sub_l:
+                    unit_row = preview[sub_idx]
+                    skip_rows.add(sub_idx)
+                elif "class/unit selectors >" in sub_l:
+                    skip_rows.add(sub_idx)
+
+            col_names = []
+            for i, h in enumerate(raw_headers):
+                clean_h = re.sub(r"\s+", " ", _cell_str(h))
+                if unit_row and i < len(unit_row):
+                    u = _cell_str(unit_row[i])
+                    if u and "unit >" not in u.lower():
+                        clean_h = f"{clean_h} ({u})"
+                col_names.append(clean_h)
+
+            return "Identified: UL Data", _dedupe_columns(col_names), header_idx + 1, skip_rows
+
+    # 2. Check for Rheem Dataq (2-row header: TESTTIME/ABSTIME + Test Time/Abs Time)
+    if len(preview) >= 3:
+        r0_upper = {_cell_str(c).upper() for c in preview[0]}
+        r1_lower = {_cell_str(c).lower() for c in preview[1]}
+        is_rheem_dataq = (
+            ("TESTTIME" in r0_upper and "ABSTIME" in r0_upper)
+            or ("test time" in r1_lower and "abs time" in r1_lower)
+        )
+        if is_rheem_dataq:
+            r0 = list(preview[0])
+            r1 = list(preview[1])
+            while r0 and _cell_str(r0[-1]) == "" and (len(r1) < len(r0) or _cell_str(r1[len(r0) - 1]) == ""):
+                r0.pop()
+            max_len = max(len(r0), len(r1))
+            # Trim trailing blanks beyond r0/r1
+            while max_len > 0:
+                t0 = _cell_str(r0[max_len - 1]) if max_len - 1 < len(r0) else ""
+                t1 = _cell_str(r1[max_len - 1]) if max_len - 1 < len(r1) else ""
+                if t0 == "" and t1 == "":
+                    max_len -= 1
+                else:
+                    break
+
+            col_names = []
+            for i in range(max_len):
+                tag = _cell_str(r0[i]) if i < len(r0) else ""
+                desc = _cell_str(r1[i]) if i < len(r1) else ""
+                if tag and desc and tag.lower() != desc.lower():
+                    col_names.append(f"{tag} ({desc})")
+                else:
+                    col_names.append(tag or desc or f"Column_{i + 1}")
+
+            return "Identified: Rheem Dataq", _dedupe_columns(col_names), 2, {0, 1}
+
+    # 3. Standard single-row header
+    raw_headers = list(preview[0])
+    while raw_headers and _cell_str(raw_headers[-1]) == "":
+        raw_headers.pop()
+    col_names = _dedupe_columns([_cell_str(h) for h in raw_headers])
+    return "General File", col_names, 1, {0}
+
+
+def _coerce_numeric_object_cols(df: pd.DataFrame) -> pd.DataFrame:
+    for c in df.columns:
+        if df[c].dtype == "object":
+            nonnull = df[c].dropna()
+            if nonnull.empty:
+                continue
+            sample = nonnull.head(25).astype(str).str.strip()
+            # Only coerce if sample values actually look numeric (avoid turning dates/strings into NaN)
+            if sample.str.fullmatch(r"[-+]?\d*\.?\d+([eE][-+]?\d+)?").mean() >= 0.8:
+                converted = pd.to_numeric(df[c], errors="coerce")
+                if converted.notna().sum() >= len(nonnull) * 0.8:
+                    df[c] = converted
+    return df
+
+
+def _read_formatted_dataframe(
+    file_bytes: bytes,
+    filename: str,
+    sheet_name: str | None = None,
+) -> tuple[pd.DataFrame, str, list[str], str | None]:
+    fname_lower = filename.lower()
+
+    # -----------------------------------------------------
+    # Excel .xlsx / .xlsm (fast streaming openpyxl)
+    # -----------------------------------------------------
+    if fname_lower.endswith((".xlsx", ".xlsm")):
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        try:
+            sheet_names = list(wb.sheetnames)
+            if not sheet_names:
+                return pd.DataFrame(), "Empty Excel", [], None
+
+            if sheet_name and sheet_name in sheet_names:
+                active_sheet = sheet_name
+            else:
+                # Auto-pick the best sheet (prioritize Rheem/UL match, else widest/longest sheet)
+                best_sheet = sheet_names[0]
+                best_rank = -1
+                for s_name in sheet_names:
+                    ws_check = wb[s_name]
+                    prev = [list(r) for r in itertools.islice(ws_check.iter_rows(values_only=True), 15)]
+                    fmt, cols, _, _ = _detect_format_from_preview(prev)
+                    rank = len(cols)
+                    if fmt.startswith("Identified:"):
+                        rank += 1000
+                    if len(prev) >= 3:
+                        rank += 50
+                    if rank > best_rank:
+                        best_rank = rank
+                        best_sheet = s_name
+                active_sheet = best_sheet
+
+            ws = wb[active_sheet]
+            row_iter = ws.iter_rows(values_only=True)
+            preview = [list(r) for r in itertools.islice(row_iter, 15)]
+            if not preview:
+                return pd.DataFrame(), "Empty Excel Sheet", sheet_names, active_sheet
+
+            detected_fmt, col_names, data_start_idx, skip_rows = _detect_format_from_preview(preview)
+            n_cols = len(col_names)
+            if n_cols == 0:
+                return pd.DataFrame(), detected_fmt, sheet_names, active_sheet
+
+            data_rows = []
+            for r_idx in range(data_start_idx, len(preview)):
+                if r_idx not in skip_rows:
+                    row = preview[r_idx]
+                    trimmed = [row[i] if i < len(row) else None for i in range(n_cols)]
+                    if any(v is not None and str(v).strip() != "" for v in trimmed):
+                        data_rows.append(trimmed)
+
+            for row in row_iter:
+                trimmed = [row[i] if i < len(row) else None for i in range(n_cols)]
+                if any(v is not None and str(v).strip() != "" for v in trimmed):
+                    data_rows.append(trimmed)
+
+            df = pd.DataFrame(data_rows, columns=col_names)
+            df = _coerce_numeric_object_cols(df)
+            return df, detected_fmt, sheet_names, active_sheet
+        finally:
+            wb.close()
+
+    # -----------------------------------------------------
+    # Legacy Excel .xls
+    # -----------------------------------------------------
+    if fname_lower.endswith(".xls"):
+        xl = pd.ExcelFile(io.BytesIO(file_bytes))
+        sheet_names = list(xl.sheet_names)
+        active_sheet = sheet_name if (sheet_name and sheet_name in sheet_names) else sheet_names[0]
+        raw_df = xl.parse(active_sheet, header=None)
+        preview = raw_df.head(15).values.tolist()
+        detected_fmt, col_names, data_start_idx, skip_rows = _detect_format_from_preview(preview)
+        n_cols = len(col_names)
+        keep_indices = [i for i in range(data_start_idx, len(raw_df)) if i not in skip_rows]
+        df = raw_df.iloc[keep_indices, :n_cols].copy()
+        df.columns = col_names
+        df = df.dropna(how="all").reset_index(drop=True)
+        df = _coerce_numeric_object_cols(df)
+        return df, detected_fmt, sheet_names, active_sheet
+
+    # -----------------------------------------------------
+    # CSV
+    # -----------------------------------------------------
+    text = _decode_csv_bytes(file_bytes)
+    preview = list(itertools.islice(csv.reader(io.StringIO(text)), 15))
+    if not preview:
+        return pd.DataFrame(), "Empty CSV", [], None
+
+    detected_fmt, col_names, _, skip_rows = _detect_format_from_preview(preview)
+    if detected_fmt.startswith("Identified:"):
+        df = pd.read_csv(
+            io.StringIO(text),
+            header=None,
+            names=col_names,
+            skiprows=sorted(skip_rows),
+            usecols=range(len(col_names)),
+        )
+        return df, detected_fmt, [], None
+
+    df = pd.read_csv(io.StringIO(text))
+    df.columns = _dedupe_columns(df.columns.tolist())
+    return df, "General CSV", [], None
 
 
 def _safe_to_datetime(series: pd.Series) -> pd.Series:
@@ -30,6 +274,12 @@ def _name_score(col_name: str, keywords: tuple[str, ...]) -> int:
     return score
 
 
+def _clean_time_strings(s: pd.Series) -> pd.Series:
+    s = s.astype(str).str.strip()
+    s = s.str.replace(r"^(?:\d+\s+days\s+|1899-12-30\s+|1900-01-01\s+)", "", regex=True)
+    return s
+
+
 def _classify_column(df: pd.DataFrame, col: str) -> dict | None:
     sample = df[col].dropna().head(25)
     if sample.empty:
@@ -43,6 +293,17 @@ def _classify_column(df: pd.DataFrame, col: str) -> dict | None:
     has_any_time_name = (_name_score(col, dt_kw + date_kw + time_kw) > 0)
 
     if pd.api.types.is_datetime64_any_dtype(df[col]):
+        valid_dt = sample.dropna()
+        if not valid_dt.empty:
+            is_midnight = (
+                (valid_dt.dt.hour == 0).all()
+                and (valid_dt.dt.minute == 0).all()
+                and (valid_dt.dt.second == 0).all()
+            )
+            if is_midnight and _name_score(col, date_kw) > 0:
+                return {"col": col, "kind": "date_str", "score": 70 + _name_score(col, date_kw)}
+            if (valid_dt.dt.year <= 1900).all() and _name_score(col, time_kw) > 0:
+                return {"col": col, "kind": "time_str", "score": 65 + _name_score(col, time_kw)}
         return {"col": col, "kind": "datetime", "score": 100 + _name_score(col, dt_kw)}
 
     if pd.api.types.is_numeric_dtype(df[col]):
@@ -61,22 +322,23 @@ def _classify_column(df: pd.DataFrame, col: str) -> dict | None:
                 return {"col": col, "kind": "time_hhmmss", "score": 60 + _name_score(col, time_kw)}
 
         if 1e18 <= med <= 2e19:
-            return {"col": col, "kind": "epoch_ns", "score": 90 + _name_score(col, dt_kw)}
+            return {"col": col, "kind": "epoch_ns", "score": 95 + _name_score(col, dt_kw)}
         if 1e15 <= med <= 2e16:
-            return {"col": col, "kind": "epoch_us", "score": 90 + _name_score(col, dt_kw)}
+            return {"col": col, "kind": "epoch_us", "score": 95 + _name_score(col, dt_kw)}
         if 1e12 <= med <= 2e13:
-            return {"col": col, "kind": "epoch_ms", "score": 90 + _name_score(col, dt_kw)}
+            return {"col": col, "kind": "epoch_ms", "score": 95 + _name_score(col, dt_kw)}
         if 9e8 <= med <= 4e9:
-            return {"col": col, "kind": "epoch_s", "score": 90 + _name_score(col, dt_kw)}
-        if 25000 <= med <= 75000 and _name_score(col, ("date", "abs", "timestamp", "time")) > 0:
-            return {"col": col, "kind": "excel_days", "score": 80 + _name_score(col, dt_kw)}
+            return {"col": col, "kind": "epoch_s", "score": 95 + _name_score(col, dt_kw)}
+        if 25000 <= med <= 75000 and _name_score(col, ("date", "abs", "abstime", "timestamp", "time")) > 0:
+            return {"col": col, "kind": "excel_days", "score": 95 + _name_score(col, dt_kw)}
 
         if (vals >= 0).all() and vals.is_monotonic_increasing:
             return {"col": col, "kind": "elapsed_s", "score": 45 + _name_score(col, ("abs time", "abstime", "elapsed", "time"))}
 
         return None
 
-    s = sample.astype(str).str.strip()
+    s = _clean_time_strings(sample)
+    s = s.str.replace(r"\s+00:00:00$", "", regex=True)
     s = s[s != ""]
     if s.empty:
         return None
@@ -125,7 +387,7 @@ def analyze_time_candidates(df: pd.DataFrame) -> list[dict]:
                 "col2": t["col"],
                 "kind1": d["kind"],
                 "kind2": t["kind"],
-                "score": 110 + (d["score"] + t["score"]) // 10,
+                "score": 115 + (d["score"] + t["score"]) // 10,
             })
 
     for c in classified:
@@ -169,17 +431,19 @@ def build_datetime_series(df: pd.DataFrame, candidate: dict | None) -> pd.Series
     c1, c2 = candidate["col1"], candidate["col2"]
 
     if mode == "date_time_pair":
-        if candidate["kind1"] == "date_yyyymmdd":
+        if pd.api.types.is_datetime64_any_dtype(df[c1]):
+            d_str = df[c1].dt.strftime("%Y-%m-%d").fillna("")
+        elif candidate["kind1"] == "date_yyyymmdd":
             d_str = pd.to_numeric(df[c1], errors="coerce").astype("Int64").astype(str)
             d_str = d_str.str.replace(r"^(\d{4})(\d{2})(\d{2})$", r"\1-\2-\3", regex=True)
         else:
-            d_str = df[c1].astype(str).str.strip()
+            d_str = df[c1].astype(str).str.strip().str.replace(r"\s+00:00:00$", "", regex=True)
 
         if candidate["kind2"] == "time_hhmmss":
             t_str = pd.to_numeric(df[c2], errors="coerce").astype("Int64").astype(str).str.zfill(6)
             t_str = t_str.str.replace(r"^(\d{2})(\d{2})(\d{2})$", r"\1:\2:\3", regex=True)
         else:
-            t_str = df[c2].astype(str).str.strip()
+            t_str = _clean_time_strings(df[c2])
 
         return _safe_to_datetime(d_str + " " + t_str)
 
@@ -196,7 +460,7 @@ def build_datetime_series(df: pd.DataFrame, candidate: dict | None) -> pd.Series
             t_str = pd.to_numeric(df[c1], errors="coerce").astype("Int64").astype(str).str.zfill(6)
             t_str = t_str.str.replace(r"^(\d{2})(\d{2})(\d{2})$", r"\1:\2:\3", regex=True)
         else:
-            t_str = df[c1].astype(str).str.strip()
+            t_str = _clean_time_strings(df[c1])
 
         dt = _safe_to_datetime(today_str + " " + t_str)
         rollovers = (dt.diff() < pd.Timedelta(hours=-12)).fillna(False).cumsum()
@@ -217,67 +481,109 @@ def build_datetime_series(df: pd.DataFrame, candidate: dict | None) -> pd.Series
     return base + pd.to_timedelta(range(len(df)), unit="s")
 
 
-@st.cache_data(show_spinner="Reading and analyzing CSV columns...")
-def load_and_analyze_csv(file_bytes: bytes) -> tuple[pd.DataFrame, list[dict]]:
-    df = pd.read_csv(io.BytesIO(file_bytes))
-    df.columns = df.columns.astype(str).str.strip()
+@st.cache_data(show_spinner="Reading and analyzing file...")
+def load_and_analyze_file(
+    file_bytes: bytes,
+    filename: str,
+    sheet_name: str | None = None,
+) -> tuple[pd.DataFrame, str, list[dict], list[str], str | None]:
+    df, detected_fmt, sheet_names, active_sheet = _read_formatted_dataframe(file_bytes, filename, sheet_name)
     candidates = analyze_time_candidates(df)
-    return df, candidates
+    return df, detected_fmt, candidates, sheet_names, active_sheet
 
 
 @st.cache_data(show_spinner="Parsing X-axis datetime...")
-def get_cached_datetime(file_bytes: bytes, candidate: dict | None) -> pd.Series:
-    df = pd.read_csv(io.BytesIO(file_bytes))
-    df.columns = df.columns.astype(str).str.strip()
-    return build_datetime_series(df, candidate)
+def get_cached_datetime(
+    _df: pd.DataFrame,
+    file_bytes: bytes,
+    filename: str,
+    sheet_name: str | None,
+    candidate: dict | None,
+) -> pd.Series:
+    return build_datetime_series(_df, candidate)
 
 
 # ---------------------------------------------------------
-# 1. UPLOAD & AUTO-ANALYZE ONE OR MORE CSV FILES
+# 1. TWO IMPORT AREAS (ECONET DATA + TEST CELL DATA)
 # ---------------------------------------------------------
-uploaded_files = st.file_uploader(
-    "Upload one or more CSV files here",
-    type=["csv"],
-    accept_multiple_files=True,
-)
+up_col1, up_col2 = st.columns(2)
 
-if uploaded_files:
+with up_col1:
+    st.markdown("#### 1. Econet / General Data")
+    econet_files = st.file_uploader(
+        "Upload Econet or general file(s) (CSV / Excel)",
+        type=["csv", "xlsx", "xls"],
+        accept_multiple_files=True,
+        key="econet_uploader",
+    )
+
+with up_col2:
+    st.markdown("#### 2. Test Cell Data (Internal / External)")
+    testcell_files = st.file_uploader(
+        "Upload Test Cell file(s) (Rheem Dataq / UL Data — CSV / Excel)",
+        type=["csv", "xlsx", "xls"],
+        accept_multiple_files=True,
+        key="testcell_uploader",
+    )
+
+combined_inputs = []
+for idx, f in enumerate(econet_files or [], start=1):
+    combined_inputs.append((f"E{idx}", "Econet", f))
+for idx, f in enumerate(testcell_files or [], start=1):
+    combined_inputs.append((f"T{idx}", "Test Cell", f))
+
+if combined_inputs:
     datasets = {}
     all_variable_options = []
     any_large_file = False
 
-    for file_idx, uploaded_file in enumerate(uploaded_files, start=1):
-        fid = f"F{file_idx}"
+    for fid, source_group, uploaded_file in combined_inputs:
         file_bytes = uploaded_file.getvalue()
-        df, candidates = load_and_analyze_csv(file_bytes)
+        sheet_key = f"sheet_{fid}_{uploaded_file.name}"
+        selected_sheet = st.session_state.get(sheet_key, None)
+
+        df, detected_fmt, candidates, sheet_names, active_sheet = load_and_analyze_file(
+            file_bytes, uploaded_file.name, selected_sheet
+        )
 
         if len(df) > 50000:
             any_large_file = True
 
-        if candidates:
-            labels = [c["label"] for c in candidates]
-            with st.expander(
-                f"**{fid} — {uploaded_file.name}** ({len(df):,} rows) | X-Axis: {labels[0]}",
-                expanded=False,
-            ):
+        badge = f"**{detected_fmt}**"
+        summary_x = candidates[0]["label"] if candidates else "Synthetic 1s datetime"
+        with st.expander(
+            f"**{fid} — {uploaded_file.name}** | {badge} | {len(df):,} rows | X-Axis: {summary_x}",
+            expanded=False,
+        ):
+            if len(sheet_names) > 1:
+                st.selectbox(
+                    f"Excel sheet for {fid}",
+                    options=sheet_names,
+                    index=sheet_names.index(active_sheet) if active_sheet in sheet_names else 0,
+                    key=sheet_key,
+                )
+
+            if candidates:
+                labels = [c["label"] for c in candidates]
                 selected_label = st.selectbox(
                     f"Choose detected time source for {fid}",
                     options=labels,
                     index=0,
-                    key=f"time_src_{fid}_{uploaded_file.name}",
+                    key=f"time_src_{fid}_{uploaded_file.name}_{active_sheet}",
                 )
                 chosen_candidate = candidates[labels.index(selected_label)]
-        else:
-            chosen_candidate = None
-            st.warning(
-                f"**{fid} — {uploaded_file.name}** ({len(df):,} rows): No Date/Time/Abs-Time column detected — using synthetic 1s datetime index."
-            )
+            else:
+                chosen_candidate = None
+                st.warning("No Date/Time/Abs-Time column detected — using synthetic 1s datetime index.")
 
-        x_datetime = get_cached_datetime(file_bytes, chosen_candidate)
+        x_datetime = get_cached_datetime(df, file_bytes, uploaded_file.name, active_sheet, chosen_candidate)
         numeric_cols = df.select_dtypes(include="number").columns.tolist()
 
         datasets[fid] = {
             "name": uploaded_file.name,
+            "source_group": source_group,
+            "detected_fmt": detected_fmt,
+            "active_sheet": active_sheet,
             "df": df,
             "x_datetime": x_datetime,
             "numeric_cols": numeric_cols,
@@ -288,7 +594,7 @@ if uploaded_files:
             all_variable_options.append((fid, col))
 
     multi_file = len(datasets) > 1
-    st.success(f"Ready! Loaded {len(datasets)} CSV file(s) with {len(all_variable_options)} total numeric variables.")
+    st.success(f"Ready! Loaded {len(datasets)} file(s) with {len(all_variable_options)} total numeric variables.")
 
     st.divider()
 
@@ -310,10 +616,9 @@ if uploaded_files:
         fast_downsample = st.checkbox(
             "Fast downsample (15k pts/file)",
             value=any_large_file,
-            help="Speeds up huge CSVs by plotting evenly spaced points per file",
+            help="Speeds up huge files by plotting evenly spaced points per file",
         )
 
-    # Prepare plotted DataFrames & X-axes (downsampled per file if enabled)
     plot_sources = {}
     for fid, data in datasets.items():
         df_i = data["df"]
@@ -328,7 +633,7 @@ if uploaded_files:
     all_graphs_config = []
 
     st.markdown(f"**Configure your {total_graphs} graph(s) below:**")
-    tabs = st.tabs([f"Graph {i+1}" for i in range(total_graphs)])
+    tabs = st.tabs([f"Graph {i + 1}" for i in range(total_graphs)])
 
     def format_var_option(opt: tuple[str, str]) -> str:
         fid, col_name = opt
@@ -336,9 +641,9 @@ if uploaded_files:
 
     for i, tab in enumerate(tabs):
         with tab:
-            st.subheader(f"Graph {i+1} Setup")
+            st.subheader(f"Graph {i + 1} Setup")
             num_axes = st.number_input(
-                f"How many Y-Axes for Graph {i+1}?",
+                f"How many Y-Axes for Graph {i + 1}?",
                 min_value=1,
                 max_value=10,
                 value=1,
@@ -350,7 +655,7 @@ if uploaded_files:
             for a in range(num_axes):
                 with axis_cols[a]:
                     selected = st.multiselect(
-                        f"Axis {a+1} Variables",
+                        f"Axis {a + 1} Variables",
                         options=all_variable_options,
                         format_func=format_var_option,
                         key=f"g{i}_a{a}",
@@ -383,7 +688,7 @@ if uploaded_files:
             rows=grid_rows,
             cols=grid_cols,
             shared_xaxes="all" if sync_zoom else False,
-            subplot_titles=[f"Graph {i+1}" for i in range(total_graphs)],
+            subplot_titles=[f"Graph {i + 1}" for i in range(total_graphs)],
             horizontal_spacing=h_space,
             vertical_spacing=v_space,
         )
@@ -431,7 +736,7 @@ if uploaded_files:
                     else:
                         pos = min(1.0, domain_end + shift * (axis_index - 1))
                         fig.layout[target_y_layout] = dict(
-                            title=f"Axis {axis_index+1}",
+                            title=f"Axis {axis_index + 1}",
                             side="right",
                             overlaying=y_axis_name,
                             anchor="free",
@@ -467,7 +772,7 @@ if uploaded_files:
             fig.layout[xk].showticklabels = True
             fig.layout[xk].type = "date"
 
-        ui_key = "|".join(f"{d['name']}:{d['chosen_label']}" for d in datasets.values()) + f"|{sync_zoom}"
+        ui_key = "|".join(f"{d['name']}:{d['active_sheet']}:{d['chosen_label']}" for d in datasets.values()) + f"|{sync_zoom}"
         fig.update_layout(
             height=max(480, 380 * grid_rows),
             hovermode="x unified",
